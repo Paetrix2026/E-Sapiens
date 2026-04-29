@@ -1,0 +1,134 @@
+import numpy as np
+import pandas as pd
+
+np.random.seed(42)
+
+samples_per_class = 300
+data = []
+
+
+# Class 0 = Normal
+
+for _ in range(samples_per_class):
+    peak_pressure = np.random.normal(22, 2.5)
+    pressure_range = np.random.normal(9, 1.8)
+    peak_flow = np.random.normal(42, 4)
+    mean_flow_inhale = np.random.normal(30, 2.5)
+    pressure_variance = np.random.normal(2.0, 0.5)
+    num_pressure_peaks = np.random.choice([1, 2], p=[0.85, 0.15])
+    pressure_dip = np.random.normal(0.8, 0.3)
+
+    data.append([
+        peak_pressure,
+        pressure_range,
+        peak_flow,
+        mean_flow_inhale,
+        pressure_variance,
+        num_pressure_peaks,
+        pressure_dip,
+        0
+    ])
+
+# Class 1 = Double Trigger
+
+for _ in range(samples_per_class):
+    peak_pressure = np.random.normal(28, 3.0)
+    pressure_range = np.random.normal(13, 2.2)
+    peak_flow = np.random.normal(35, 5)
+    mean_flow_inhale = np.random.normal(33, 2.8)
+    pressure_variance = np.random.normal(4.5, 0.8)
+    num_pressure_peaks = np.random.choice([2, 3, 4], p=[0.35, 0.45, 0.20])
+    pressure_dip = np.random.normal(1.8, 0.5)
+
+    data.append([
+        peak_pressure,
+        pressure_range,
+        peak_flow,
+        mean_flow_inhale,
+        pressure_variance,
+        num_pressure_peaks,
+        pressure_dip,
+        1
+    ])
+# Class 2 = Flow Starvation
+
+for _ in range(samples_per_class):
+    peak_pressure = np.random.normal(31, 3.2)
+    pressure_range = np.random.normal(15, 2.5)
+    peak_flow = np.random.normal(26, 4.5)
+    mean_flow_inhale = np.random.normal(36, 3.0)
+    pressure_variance = np.random.normal(5.5, 1.0)
+    num_pressure_peaks = np.random.choice([1, 2, 3], p=[0.25, 0.50, 0.25])
+    pressure_dip = np.random.normal(3.2, 0.7)
+
+    data.append([
+        peak_pressure,
+        pressure_range,
+        peak_flow,
+        mean_flow_inhale,
+        pressure_variance,
+        num_pressure_peaks,
+        pressure_dip,
+        2
+    ])
+
+df = pd.DataFrame(data, columns=columns)
+
+
+# Save dataset
+
+df.to_csv("ventilator_dataset_v2.csv", index=False)
+
+print("Dataset saved as ventilator_dataset_v2.csv")
+print(df.head())
+print(df['label'].value_counts())
+
+from sklearn.tree import DecisionTreeClassifier, export_text
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report
+
+FEATURES = [
+    'peak_pressure',
+    'pressure_range',
+    'peak_flow',
+    'mean_flow_inhale',
+    'pressure_variance',
+    'num_pressure_peaks',
+    'pressure_dip'
+]
+
+df = pd.read_csv("ventilator_dataset_v2.csv")
+
+X = df[FEATURES].values
+y = df['label'].values
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+clf = DecisionTreeClassifier(max_depth=4, random_state=42)
+clf.fit(X_train, y_train)
+
+y_pred = clf.predict(X_test)
+
+print(classification_report(
+    y_test,
+    y_pred,
+    target_names=['Normal', 'Double Trigger', 'Flow Starvation']
+))
+
+print(export_text(clf, feature_names=FEATURES))
+import json
+
+tree = clf.tree_
+
+thresholds = {}
+for i in range(tree.node_count):
+    if tree.feature[i] != -2:  # -2 means leaf node
+        fname = FEATURES[tree.feature[i]]
+        tval = round(float(tree.threshold[i]), 4)
+        if fname not in thresholds:
+            thresholds[fname] = []
+        thresholds[fname].append(tval)
+
+print(json.dumps(thresholds, indent=2))
