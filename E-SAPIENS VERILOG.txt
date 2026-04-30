@@ -1,0 +1,410 @@
+// decision_tree.v
+// Combinational classifier — direct translation of trained decision tree
+// All inputs are fixed-point x100 (e.g., 28.06 -> 2806), EXCEPT num_peaks (raw integer)
+// Outputs: 00 = Normal, 01 = Double Trigger, 10 = Flow Starvation
+
+module decision_tree (
+    input  wire [15:0] pressure_variance,   // x100
+    input  wire [15:0] pressure_dip,        // x100
+    input  wire [15:0] peak_pressure,       // x100
+    input  wire [15:0] peak_flow,           // x100
+    input  wire [3:0]  num_peaks,           // raw integer (NOT x100)
+    output reg  [1:0]  asyn_type            // 00=Normal, 01=DT, 10=FS
+);
+
+    // Thresholds (float x100, truncated to integer)
+    localparam PV_308  = 16'd308;
+    localparam PV_531  = 16'd531;
+    localparam PV_551  = 16'd551;
+
+    localparam PD_159  = 16'd159;
+    localparam PD_378  = 16'd378;
+    localparam PD_249  = 16'd249;
+    // PD_273 branch is redundant (both sides -> class 2), collapsed below
+
+    localparam PP_2806 = 16'd2806;
+    localparam PP_2074 = 16'd2074;
+
+    localparam PF_2917 = 16'd2917;
+    localparam PF_3402 = 16'd3402;
+
+    localparam NP_1    = 4'd1;   // num_peaks <= 1 (not x100)
+
+    always @(*) begin
+        if (pressure_variance <= PV_308) begin
+            if (pressure_dip <= PD_159) begin
+                if (peak_pressure <= PP_2806)
+                    asyn_type = 2'b00; // Normal
+                else
+                    asyn_type = 2'b01; // Double Trigger
+            end else begin
+                // pressure_dip > 1.59
+                if (pressure_dip <= PD_378) begin
+                    if (peak_pressure <= PP_2074)
+                        asyn_type = 2'b00; // Normal
+                    else
+                        asyn_type = 2'b01; // Double Trigger
+                end else begin
+                    // pressure_dip > 3.78
+                    asyn_type = 2'b10; // Flow Starvation
+                end
+            end
+        end else begin
+            // pressure_variance > 3.08
+            if (pressure_dip <= PD_249) begin
+                if (peak_flow <= PF_2917) begin
+                    if (pressure_variance <= PV_531)
+                        asyn_type = 2'b01; // Double Trigger
+                    else
+                        asyn_type = 2'b10; // Flow Starvation
+                end else begin
+                    // peak_flow > 29.17
+                    if (num_peaks <= NP_1)
+                        asyn_type = 2'b10; // Flow Starvation
+                    else
+                        asyn_type = 2'b01; // Double Trigger
+                end
+            end else begin
+                // pressure_dip > 2.49
+                if (peak_flow <= PF_3402) begin
+                    // Both pressure_dip <= 2.73 and > 2.73 give class 2
+                    // Redundant split collapsed
+                    asyn_type = 2'b10; // Flow Starvation
+                end else begin
+                    // peak_flow > 34.02
+                    if (pressure_variance <= PV_551)
+                        asyn_type = 2'b01; // Double Trigger
+                    else
+                        asyn_type = 2'b10; // Flow Starvation
+                end
+            end
+        end
+    end
+
+endmodule
+// feature_compute.v
+// Accumulates features during INHALE.
+// inhale_active: HIGH during INHALE state
+// freeze_en: HIGH when flow drops (exhale confirmation period) — stops accumulation early
+// compute_en: HIGH in COMPUTE state — latches accumulators to output registers
+// clear_en: HIGH in EVALUATE state — resets accumulators for next breath
+
+module feature_compute (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        inhale_active,
+    input  wire        freeze_en,    // stop accumulating (flow dropped, awaiting exhale confirm)
+    input  wire        compute_en,
+    input  wire        clear_en,
+    input  wire [15:0] pressure,
+    input  wire [15:0] flow,
+
+    output reg  [15:0] peak_pressure,
+    output reg  [15:0] peak_flow,
+    output reg  [15:0] pressure_dip,
+    output reg  [15:0] pressure_variance,
+    output reg  [3:0]  num_peaks
+);
+
+    reg [15:0] running_max_pressure;
+    reg [15:0] running_min_pressure;
+    reg [15:0] running_max_flow;
+    reg [15:0] running_max_dip;
+    reg [3:0]  peak_count;
+    reg [15:0] prev_pressure;
+    reg        was_rising;
+    reg        frozen;  // latch: once frozen, stay frozen until clear
+
+    wire accumulate = inhale_active && !frozen;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            peak_pressure        <= 16'd0;
+            peak_flow            <= 16'd0;
+            pressure_dip         <= 16'd0;
+            pressure_variance    <= 16'd0;
+            num_peaks            <= 4'd0;
+            running_max_pressure <= 16'd0;
+            running_min_pressure <= 16'hFFFF;
+            running_max_flow     <= 16'd0;
+            running_max_dip      <= 16'd0;
+            peak_count           <= 4'd0;
+            prev_pressure        <= 16'd0;
+            was_rising           <= 1'b0;
+            frozen               <= 1'b0;
+
+        end else if (clear_en) begin
+            running_max_pressure <= 16'd0;
+            running_min_pressure <= 16'hFFFF;
+            running_max_flow     <= 16'd0;
+            running_max_dip      <= 16'd0;
+            peak_count           <= 4'd0;
+            prev_pressure        <= 16'd0;
+            was_rising           <= 1'b0;
+            frozen               <= 1'b0;
+
+        end else if (compute_en) begin
+            peak_pressure     <= running_max_pressure;
+            peak_flow         <= running_max_flow;
+            pressure_dip      <= running_max_dip;
+            pressure_variance <= (running_max_pressure > running_min_pressure)
+                                  ? (running_max_pressure - running_min_pressure)
+                                  : 16'd0;
+            num_peaks         <= peak_count;
+
+        end else if (inhale_active && freeze_en && !frozen) begin
+            // Flow just dropped — freeze accumulators now, don't touch them again
+            frozen <= 1'b1;
+
+        end else if (accumulate) begin
+            if (pressure > running_max_pressure)
+                running_max_pressure <= pressure;
+            if (pressure < running_min_pressure)
+                running_min_pressure <= pressure;
+            if (flow > running_max_flow)
+                running_max_flow <= flow;
+            if (running_max_pressure > pressure) begin
+                if ((running_max_pressure - pressure) > running_max_dip)
+                    running_max_dip <= running_max_pressure - pressure;
+            end
+            if (pressure > prev_pressure) begin
+                was_rising <= 1'b1;
+            end else if (was_rising && pressure < prev_pressure) begin
+                was_rising <= 1'b0;
+                if (peak_count < 4'd15) peak_count <= peak_count + 1;
+            end
+            prev_pressure <= pressure;
+        end
+    end
+
+endmodule
+// venti_watchdog.v
+// FSM: IDLE -> INHALE -> EXHALE -> COMPUTE -> LATCH -> EVALUATE -> IDLE
+
+module venti_watchdog (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire [15:0] pressure,
+    input  wire [15:0] flow,
+
+    output reg         asynchrony,
+    output reg  [1:0]  asyn_type,
+    output reg  [2:0]  state_out
+);
+
+    localparam IDLE     = 3'd0;
+    localparam INHALE   = 3'd1;
+    localparam EXHALE   = 3'd2;
+    localparam COMPUTE  = 3'd3;
+    localparam LATCH    = 3'd4;
+    localparam EVALUATE = 3'd5;
+
+    localparam FLOW_THRESH            = 16'd50;
+    localparam EXHALE_CONFIRM_CYCLES  = 4'd3;
+    localparam COMPUTE_TRIGGER_CYCLES = 4'd10;
+
+    reg [2:0] state, next_state;
+    reg [3:0] low_flow_count;
+
+    // freeze_en: flow dropped during INHALE — stop accumulating immediately
+    wire freeze_en     = (state == INHALE) && (flow < FLOW_THRESH);
+    wire inhale_active = (state == INHALE);
+    wire compute_en    = (state == COMPUTE);
+    wire clear_en      = (state == EVALUATE);
+
+    wire [15:0] feat_peak_pressure;
+    wire [15:0] feat_peak_flow;
+    wire [15:0] feat_pressure_dip;
+    wire [15:0] feat_pressure_variance;
+    wire [3:0]  feat_num_peaks;
+    wire [1:0]  tree_result;
+
+    feature_compute u_features (
+        .clk               (clk),
+        .rst               (rst),
+        .inhale_active     (inhale_active),
+        .freeze_en         (freeze_en),
+        .compute_en        (compute_en),
+        .clear_en          (clear_en),
+        .pressure          (pressure),
+        .flow              (flow),
+        .peak_pressure     (feat_peak_pressure),
+        .peak_flow         (feat_peak_flow),
+        .pressure_dip      (feat_pressure_dip),
+        .pressure_variance (feat_pressure_variance),
+        .num_peaks         (feat_num_peaks)
+    );
+
+    decision_tree u_tree (
+        .pressure_variance (feat_pressure_variance),
+        .pressure_dip      (feat_pressure_dip),
+        .peak_pressure     (feat_peak_pressure),
+        .peak_flow         (feat_peak_flow),
+        .num_peaks         (feat_num_peaks),
+        .asyn_type         (tree_result)
+    );
+
+    always @(posedge clk) begin
+        if (rst) state <= IDLE;
+        else     state <= next_state;
+    end
+
+    always @(posedge clk) begin
+        if (rst) begin
+            low_flow_count <= 4'd0;
+        end else begin
+            case (state)
+                INHALE, EXHALE: begin
+                    if (flow < FLOW_THRESH)
+                        low_flow_count <= (low_flow_count < 4'd15) ? low_flow_count + 1 : 4'd15;
+                    else
+                        low_flow_count <= 4'd0;
+                end
+                default: low_flow_count <= 4'd0;
+            endcase
+        end
+    end
+
+    always @(*) begin
+        next_state = state;
+        case (state)
+            IDLE:     if (flow > FLOW_THRESH)                       next_state = INHALE;
+            INHALE:   if (low_flow_count >= EXHALE_CONFIRM_CYCLES)  next_state = EXHALE;
+            EXHALE:   if (low_flow_count >= COMPUTE_TRIGGER_CYCLES) next_state = COMPUTE;
+            COMPUTE:                                                 next_state = LATCH;
+            LATCH:                                                   next_state = EVALUATE;
+            EVALUATE:                                                next_state = IDLE;
+            default:                                                 next_state = IDLE;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (rst) begin
+            asynchrony <= 1'b0;
+            asyn_type  <= 2'b00;
+            state_out  <= 3'd0;
+        end else begin
+            state_out <= state;
+            case (state)
+                EVALUATE: begin
+                    asynchrony <= (tree_result != 2'b00);
+                    asyn_type  <= tree_result;
+                end
+                INHALE: begin
+                    // Clear at start of new breath
+                    asynchrony <= 1'b0;
+                    asyn_type  <= 2'b00;
+                end
+                default: ;
+            endcase
+        end
+    end
+
+endmodule
+
+
+
+`timescale 1ns/1ps
+
+module tb_venti_watchdog;
+    reg  clk, rst;
+    reg  [15:0] pressure, flow;
+    wire        asynchrony;
+    wire [1:0]  asyn_type;
+    wire [2:0]  state_out;
+
+    venti_watchdog dut (
+        .clk(clk), .rst(rst), .pressure(pressure), .flow(flow),
+        .asynchrony(asynchrony), .asyn_type(asyn_type), .state_out(state_out)
+    );
+
+    initial clk = 0;
+    always #10 clk = ~clk;
+
+    task apply_sample;
+        input [15:0] p; input [15:0] f; input integer n;
+        integer i;
+        begin pressure=p; flow=f; for(i=0;i<n;i=i+1) @(posedge clk); end
+    endtask
+
+    task exhale_phase;
+        input integer n;
+        begin pressure=16'd500; flow=16'd10; repeat(n) @(posedge clk); end
+    endtask
+
+    // Wait for EVALUATE (state=5) then one more cycle for registered output
+    task wait_result;
+        begin
+            // Poll until state is EVALUATE (3'd5)
+            while (state_out !== 3'd5) @(posedge clk);
+            @(posedge clk);  // registered output available now
+            #1;
+        end
+    endtask
+
+    initial begin
+        $dumpfile("tb_venti_watchdog.vcd");
+        $dumpvars(0, tb_venti_watchdog);
+        rst=1; pressure=0; flow=0;
+        repeat(5) @(posedge clk); rst=0; @(posedge clk);
+
+        // ---------------------------------------------------
+        // TEST 1: NORMAL
+        // pv = 2000-1700 = 300 <= 308 ✓
+        // pd = 2000-1950 = 50  <= 159 ✓
+        // pp = 2000 <= 2806    ✓  -> Normal (00)
+        // ---------------------------------------------------
+        $display("\n=== TEST 1: Normal Breath ===");
+        apply_sample(16'd1700, 16'd200, 2);
+        apply_sample(16'd1900, 16'd400, 3);
+        apply_sample(16'd2000, 16'd400, 3);
+        apply_sample(16'd1950, 16'd300, 3);
+        apply_sample(16'd1800, 16'd150, 3);
+        apply_sample(16'd1700, 16'd80,  2);
+        exhale_phase(15);
+        wait_result();
+        $display("  asynchrony=%b asyn_type=%b  (expect: 0 00)", asynchrony, asyn_type);
+        repeat(3) @(posedge clk);
+
+        // ---------------------------------------------------
+        // TEST 2: DOUBLE TRIGGER
+        // pv = 3000-2800 = 200 <= 308 ✓
+        // pd = 3000-2900 = 100 <= 159 ✓
+        // pp = 3000 > 2806        ✓  -> Double Trigger (01)
+        // ---------------------------------------------------
+        $display("\n=== TEST 2: Double Trigger ===");
+        apply_sample(16'd2800, 16'd300, 2);
+        apply_sample(16'd2900, 16'd500, 3);
+        apply_sample(16'd2850, 16'd400, 2);
+        apply_sample(16'd3000, 16'd500, 3);
+        apply_sample(16'd2950, 16'd400, 2);
+        apply_sample(16'd2800, 16'd100, 2);
+        exhale_phase(15);
+        wait_result();
+        $display("  asynchrony=%b asyn_type=%b  (expect: 1 01)", asynchrony, asyn_type);
+        repeat(3) @(posedge clk);
+
+        // ---------------------------------------------------
+        // TEST 3: FLOW STARVATION
+        // pv = 1600-1400 = 200 <= 308 ✓
+        // pd = 1600-1150 = 450 > 378  ✓  -> Flow Starvation (10)
+        // ---------------------------------------------------
+        $display("\n=== TEST 3: Flow Starvation ===");
+        apply_sample(16'd1400, 16'd200, 2);
+        apply_sample(16'd1500, 16'd350, 3);
+        apply_sample(16'd1600, 16'd350, 3);
+        apply_sample(16'd1150, 16'd300, 4);
+        apply_sample(16'd1400, 16'd200, 2);
+        exhale_phase(15);
+        wait_result();
+        $display("  asynchrony=%b asyn_type=%b  (expect: 1 10)", asynchrony, asyn_type);
+        repeat(3) @(posedge clk);
+
+        $display("\n=== Simulation Complete ===");
+        $finish;
+    end
+
+    always @(state_out)
+        $display("  t=%0t -> state=%0d", $time, state_out);
+
+endmodule
